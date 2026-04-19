@@ -1,0 +1,54 @@
+import React, { useState } from 'react'
+
+const CLS = [
+  { id:'pre',   title:'Pre-shift',  items:['Team briefing done','PPE checked','Previous FOD log reviewed','Machines inspected & staged'] },
+  { id:'fod',   title:'FOD walk',   items:['Full green zone walked','Debris bagged & binned','FOD log signed'] },
+  { id:'dust',  title:'Dusting',    items:['Equipment covers placed','Ceiling & fixtures dusted','Surfaces & equipment tops','Covers removed, inspected'] },
+  { id:'scrub', title:'Scrubbing',  items:['Solution tanks filled','Fresh 17" pads installed','Section scrubbed','Wet floor signs posted','Recovery tanks emptied'] },
+  { id:'post',  title:'Post-shift', items:['Machines stowed at Door 31','Shift log signed','Log left with facility manager'] },
+]
+
+export default function ChecklistPanel() {
+  const [checked, setChecked] = useState({})
+
+  function toggle(id, i) { setChecked(p=>({...p,[`${id}-${i}`]:!p[`${id}-${i}`]})) }
+  function prog(id, n) {
+    const done = Array.from({length:n},(_,i)=>checked[`${id}-${i}`]).filter(Boolean).length
+    return { done, total:n, pct:Math.round(done/n*100) }
+  }
+
+  return (
+    <div style={{ background:'var(--surf)', borderLeft:'1px solid var(--bdr)', overflow:'auto', display:'flex', flexDirection:'column' }}>
+      <div style={{ padding:'14px 16px', borderBottom:'1px solid var(--bdr)', fontFamily:'Syne,sans-serif', fontSize:14, fontWeight:700, flexShrink:0 }}>
+        Tonight's checklist
+      </div>
+      {CLS.map(cl => {
+        const { done, total, pct } = prog(cl.id, cl.items.length)
+        return (
+          <div key={cl.id} style={{ padding:'12px 14px', borderBottom:'1px solid var(--bdr)', flexShrink:0 }}>
+            <div style={{ fontFamily:'DM Mono,monospace', fontSize:10, color:'var(--txt3)', textTransform:'uppercase', letterSpacing:'0.08em', marginBottom:8, display:'flex', justifyContent:'space-between' }}>
+              {cl.title}
+              <span style={{ color:pct===100?'var(--success)':'var(--blue)' }}>{done}/{total}</span>
+            </div>
+            {cl.items.map((item, i) => {
+              const on = !!checked[`${cl.id}-${i}`]
+              return (
+                <div key={i} onClick={() => toggle(cl.id, i)}
+                  style={{ display:'flex', alignItems:'center', gap:8, padding:'5px 0', borderBottom:'0.5px solid var(--bdr)', cursor:'pointer', fontSize:12, color:on?'var(--txt3)':'var(--txt2)', textDecoration:on?'line-through':'none' }}>
+                  <input type="checkbox" readOnly checked={on} onClick={e=>{e.stopPropagation();toggle(cl.id,i)}} style={{ width:14, height:14, accentColor:'var(--blue)', flexShrink:0 }}/>
+                  {item}
+                </div>
+              )
+            })}
+            <div style={{ height:3, background:'var(--surf3)', borderRadius:2, overflow:'hidden', marginTop:8 }}>
+              <div style={{ height:'100%', borderRadius:2, background:pct===100?'var(--success)':'var(--blue)', width:`${pct}%`, transition:'width 0.3s' }}/>
+            </div>
+          </div>
+        )
+      })}
+      <div style={{ padding:'12px 14px' }}>
+        <button onClick={() => setChecked({})} style={{ width:'100%', padding:'7px', borderRadius:8, border:'1px solid var(--bdr)', background:'transparent', color:'var(--txt2)', fontSize:11, cursor:'pointer' }}>Reset checklist</button>
+      </div>
+    </div>
+  )
+}

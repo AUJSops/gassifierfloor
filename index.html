@@ -1,0 +1,581 @@
+import React, { useRef, useState, useEffect, useCallback } from 'react'
+import { supabase, uploadPhoto } from '../lib/supabase'
+import { useMapPins } from '../hooks/useRealtime'
+import { useAuth } from '../contexts/AuthContext'
+
+// Image natural dimensions from pixel analysis
+const NAT_W = 822
+const NAT_H = 928
+
+// Section definitions with exact pixel boundaries
+const SECTIONS = {
+  A1: { x:287, y:20,  w:170, h:567, color:'#3b82f6', label:'A1', day:'Mon' },
+  A2: { x:457, y:20,  w:171, h:567, color:'#10b981', label:'A2', day:'Wed' },
+  B:  { x:383, y:588, w:245, h:154, color:'#f59e0b', label:'B',  day:'Wed+Fri' },
+  C:  { x:383, y:742, w:245, h:155, color:'#a855f7', label:'C',  day:'Fri+Mon' },
+}
+
+const PIN_TYPES = {
+  fod:     { color:'#ef4444', icon:'⚠', label:'FOD' },
+  cleaned: { color:'#22c55e', icon:'✓', label:'Cleaned' },
+  incident:{ color:'#f59e0b', icon:'!', label:'Incident' },
+  note:    { color:'#3b82f6', icon:'i', label:'Note' },
+  area:    { color:'#a855f7', icon:'◻', label:'Area' },
+}
+
+function getSectionForPoint(x, y) {
+  for (const [key, s] of Object.entries(SECTIONS)) {
+    if (x >= s.x && x <= s.x+s.w && y >= s.y && y <= s.y+s.h) return key
+  }
+  return null
+}
+
+export default function InteractiveMap({ readOnly = false }) {
+  const { user, profile, isTech } = useAuth()
+  const canvasRef  = useRef(null)
+  const imgRef     = useRef(null)
+  const wrapRef    = useRef(null)
+  const [scale, setScale] = useState(1)
+
+  // Map pins from DB — real-time
+  const today = new Date().toISOString().split('T')[0]
+  const { data: allPins, refetch: refetchPins } = useMapPins({})
+  const todayPins = allPins.filter(p => p.shift_date === today)
+
+  // Tool state
+  const [activeTool, setActiveTool]   = useState('view') // view | fod | cleaned | incident | note | area
+  const [showAll, setShowAll]         = useState(false)
+  const [filterType, setFilterType]   = useState('all')
+  const [filterSection, setFilterSection] = useState('all')
+
+  // Drawing state for area tool
+  const [drawing, setDrawing]         = useState(false)
+  const [drawPoints, setDrawPoints]   = useState([])
+
+  // Pin form modal
+  const [pendingPin, setPendingPin]   = useState(null) // {x,y,type,section,points?}
+  const [pinForm, setPinForm]         = useState({ label:'', notes:'', severity:'low', photos:[] })
+  const [pinPhotos, setPinPhotos]     = useState([]) // {file, preview}
+  const [saving, setSaving]           = useState(false)
+
+  // Selected pin for detail view
+  const [selectedPin, setSelectedPin] = useState(null)
+
+  // Recompute scale when wrapper resizes
+  useEffect(() => {
+    if (!wrapRef.current) return
+    const ro = new ResizeObserver(() => {
+      if (wrapRef.current) setScale(wrapRef.current.offsetWidth / NAT_W)
+    })
+    ro.observe(wrapRef.current)
+    return () => ro.disconnect()
+  }, [])
+
+  // Canvas size
+  useEffect(() => {
+    if (!canvasRef.current || !wrapRef.current) return
+    canvasRef.current.width  = wrapRef.current.offsetWidth
+    canvasRef.current.height = wrapRef.current.offsetWidth * (NAT_H / NAT_W)
+  }, [scale])
+
+  // Draw everything on canvas
+  const draw = useCallback(() => {
+    const canvas = canvasRef.current
+    if (!canvas) return
+    const ctx = canvas.getContext('2d')
+    const s = canvas.width / NAT_W
+    ctx.clearRect(0, 0, canvas.width, canvas.height)
+
+    // Section overlays
+    Object.values(SECTIONS).forEach(sec => {
+      ctx.fillStyle = sec.color + '22'
+      ctx.strokeStyle = sec.color
+      ctx.lineWidth = 2
+      ctx.beginPath()
+      ctx.rect(sec.x*s, sec.y*s, sec.w*s, sec.h*s)
+      ctx.fill(); ctx.stroke()
+
+      // Label pill
+      const lx = (sec.x + sec.w/2)*s
+      const ly = (sec.y + 22)*s
+      const pw = 80*s
+      ctx.fillStyle = sec.color
+      ctx.beginPath()
+      ctx.roundRect(lx-pw/2, ly-10*s, pw, 20*s, 10*s)
+      ctx.fill()
+      ctx.fillStyle = '#fff'
+      ctx.font = `bold ${11*s}px Arial`
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'middle'
+      ctx.fillText(`${sec.label} — ${sec.day}`, lx, ly)
+    })
+
+    // Pins
+    const displayPins = showAll ? allPins : todayPins
+    const filtered = displayPins.filter(p => {
+      if (filterType !== 'all' && p.pin_type !== filterType) return false
+      if (filterSection !== 'all' && p.section !== filterSection) return false
+      return true
+    })
+
+    filtered.forEach(pin => {
+      const pt = PIN_TYPES[pin.pin_type] || PIN_TYPES.note
+      const px = pin.x * s
+      const py = pin.y * s
+
+      if (pin.pin_type === 'area' && pin.polygon_points) {
+        const pts = pin.polygon_points
+        if (pts.length > 1) {
+          ctx.beginPath()
+          ctx.moveTo(pts[0].x*s, pts[0].y*s)
+          pts.slice(1).forEach(p => ctx.lineTo(p.x*s, p.y*s))
+          ctx.closePath()
+          ctx.fillStyle = pt.color + '33'
+          ctx.fill()
+          ctx.strokeStyle = pt.color
+          ctx.lineWidth = 2
+          ctx.setLineDash([6,3])
+          ctx.stroke()
+          ctx.setLineDash([])
+          // Label at centroid
+          const cx = pts.reduce((a,p)=>a+p.x,0)/pts.length*s
+          const cy = pts.reduce((a,p)=>a+p.y,0)/pts.length*s
+          ctx.fillStyle = pt.color
+          ctx.font = `bold ${10*s}px Arial`
+          ctx.textAlign = 'center'
+          ctx.textBaseline = 'middle'
+          ctx.fillText(pin.label || 'Area', cx, cy)
+        }
+        return
+      }
+
+      // Pin circle
+      const r = 12*s
+      ctx.beginPath()
+      ctx.arc(px, py, r, 0, Math.PI*2)
+      ctx.fillStyle = pin.resolved ? '#6b7280' : pt.color
+      ctx.fill()
+      ctx.strokeStyle = '#fff'
+      ctx.lineWidth = 2*s
+      ctx.stroke()
+
+      // Icon
+      ctx.fillStyle = '#fff'
+      ctx.font = `bold ${10*s}px Arial`
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'middle'
+      ctx.fillText(pt.icon, px, py)
+
+      // Pulse ring for today's unresolved FOD
+      if (!pin.resolved && pin.pin_type === 'fod' && pin.shift_date === today) {
+        ctx.beginPath()
+        ctx.arc(px, py, r + 4*s, 0, Math.PI*2)
+        ctx.strokeStyle = pt.color + '66'
+        ctx.lineWidth = 2*s
+        ctx.stroke()
+      }
+
+      // Label
+      if (pin.label) {
+        const lw = ctx.measureText(pin.label).width + 10*s
+        ctx.fillStyle = '#1a1e28ee'
+        ctx.beginPath()
+        ctx.roundRect(px - lw/2, py + r + 2*s, lw, 16*s, 4*s)
+        ctx.fill()
+        ctx.fillStyle = '#e4e8f4'
+        ctx.font = `${9*s}px Arial`
+        ctx.textAlign = 'center'
+        ctx.textBaseline = 'middle'
+        ctx.fillText(pin.label, px, py + r + 10*s)
+      }
+    })
+
+    // In-progress area drawing
+    if (drawing && drawPoints.length > 0) {
+      ctx.beginPath()
+      ctx.moveTo(drawPoints[0].x*s, drawPoints[0].y*s)
+      drawPoints.slice(1).forEach(p => ctx.lineTo(p.x*s, p.y*s))
+      ctx.strokeStyle = PIN_TYPES.area.color
+      ctx.lineWidth = 2
+      ctx.setLineDash([5,3])
+      ctx.stroke()
+      ctx.setLineDash([])
+      drawPoints.forEach((p, i) => {
+        ctx.beginPath()
+        ctx.arc(p.x*s, p.y*s, 5*s, 0, Math.PI*2)
+        ctx.fillStyle = i===0?'#fff':PIN_TYPES.area.color
+        ctx.fill()
+      })
+    }
+  }, [allPins, todayPins, showAll, filterType, filterSection, drawing, drawPoints, scale, today])
+
+  useEffect(() => { draw() }, [draw])
+
+  // Get canvas coordinates from mouse/touch event
+  function getCanvasPos(e) {
+    const rect = canvasRef.current.getBoundingClientRect()
+    const clientX = e.touches ? e.touches[0].clientX : e.clientX
+    const clientY = e.touches ? e.touches[0].clientY : e.clientY
+    const s = canvasRef.current.width / NAT_W
+    return {
+      x: Math.round((clientX - rect.left) / s),
+      y: Math.round((clientY - rect.top)  / s),
+    }
+  }
+
+  function handleCanvasClick(e) {
+    if (readOnly) { handleViewClick(e); return }
+    const pos = getCanvasPos(e)
+
+    if (activeTool === 'view') { handleViewClick(e); return }
+
+    if (activeTool === 'area') {
+      // Double-click or close to start point = finish polygon
+      if (drawPoints.length > 2) {
+        const d = Math.hypot(pos.x - drawPoints[0].x, pos.y - drawPoints[0].y)
+        if (d < 15) {
+          const sec = getSectionForPoint(drawPoints[0].x, drawPoints[0].y)
+          setPendingPin({ type:'area', x:drawPoints[0].x, y:drawPoints[0].y, section:sec, points:[...drawPoints] })
+          setDrawing(false)
+          setDrawPoints([])
+          return
+        }
+      }
+      setDrawing(true)
+      setDrawPoints(prev => [...prev, pos])
+      return
+    }
+
+    // Point-type pin
+    const sec = getSectionForPoint(pos.x, pos.y)
+    setPendingPin({ type:activeTool, x:pos.x, y:pos.y, section:sec })
+    setPinForm({ label:'', notes:'', severity:'low' })
+    setPinPhotos([])
+  }
+
+  function handleViewClick(e) {
+    const pos = getCanvasPos(e)
+    const s = canvasRef.current.width / NAT_W
+    // Check if clicked on a pin
+    const displayPins = showAll ? allPins : todayPins
+    const hit = displayPins.find(pin => {
+      if (pin.pin_type === 'area') return false
+      const dx = pin.x - pos.x, dy = pin.y - pos.y
+      return Math.hypot(dx, dy) < 14
+    })
+    if (hit) setSelectedPin(hit)
+    else setSelectedPin(null)
+  }
+
+  async function savePin() {
+    if (!pendingPin) return
+    setSaving(true)
+    try {
+      let photoUrls = []
+      if (pinPhotos.length > 0) {
+        photoUrls = await Promise.all(pinPhotos.map(p => uploadPhoto(p.file, 'pins')))
+      }
+      await supabase.from('map_pins').insert({
+        pin_type: pendingPin.type,
+        x: pendingPin.x,
+        y: pendingPin.y,
+        polygon_points: pendingPin.points ? pendingPin.points : null,
+        section: pendingPin.section,
+        service_night: getNight(),
+        label: pinForm.label || PIN_TYPES[pendingPin.type]?.label || pendingPin.type,
+        notes: pinForm.notes,
+        severity: pendingPin.type === 'cleaned' ? null : pinForm.severity,
+        photo_urls: photoUrls,
+        technician_name: profile?.full_name || '',
+        shift_date: today,
+        created_by: user.id,
+      })
+      refetchPins()
+      setPendingPin(null)
+    } catch(e) { console.error(e) }
+    setSaving(false)
+  }
+
+  async function resolvePin(id) {
+    await supabase.from('map_pins').update({ resolved:true, resolved_at:new Date().toISOString() }).eq('id',id)
+    refetchPins()
+    setSelectedPin(null)
+  }
+
+  async function deletePin(id) {
+    if (!window.confirm('Delete this pin?')) return
+    await supabase.from('map_pins').delete().eq('id', id)
+    refetchPins()
+    setSelectedPin(null)
+  }
+
+  function getNight() {
+    const d = new Date().getDay()
+    if (d===1) return 'Monday'
+    if (d===3) return 'Wednesday'
+    if (d===5) return 'Friday'
+    return 'Monday'
+  }
+
+  function addPinPhoto(e) {
+    Array.from(e.target.files).forEach(file => {
+      const reader = new FileReader()
+      reader.onload = ev => setPinPhotos(prev => [...prev, { file, preview:ev.target.result }])
+      reader.readAsDataURL(file)
+    })
+  }
+
+  function cancelDraw() { setDrawing(false); setDrawPoints([]) }
+
+  const displayPins = showAll ? allPins : todayPins
+
+  return (
+    <div>
+      {/* Toolbar */}
+      {!readOnly && (
+        <div style={{ display:'flex', flexWrap:'wrap', gap:8, marginBottom:12, alignItems:'center' }}>
+          <span style={{ fontSize:11, color:'var(--txt3)', fontFamily:'DM Mono,monospace', marginRight:4 }}>TOOL:</span>
+          {Object.entries(PIN_TYPES).map(([key, pt]) => (
+            <button key={key}
+              onClick={() => { setActiveTool(key); setDrawing(false); setDrawPoints([]) }}
+              style={{
+                padding:'6px 12px', borderRadius:20, border:`1.5px solid ${activeTool===key?pt.color:'var(--bdr)'}`,
+                background: activeTool===key ? pt.color+'22' : 'transparent',
+                color: activeTool===key ? pt.color : 'var(--txt2)',
+                fontSize:12, cursor:'pointer', fontFamily:'Inter,sans-serif', transition:'all 0.12s',
+              }}>
+              {pt.icon} {pt.label}
+            </button>
+          ))}
+          <button
+            onClick={() => { setActiveTool('view'); setDrawing(false); setDrawPoints([]) }}
+            style={{
+              padding:'6px 12px', borderRadius:20, border:`1.5px solid ${activeTool==='view'?'var(--blue)':'var(--bdr)'}`,
+              background: activeTool==='view'?'rgba(59,130,246,0.12)':'transparent',
+              color: activeTool==='view'?'var(--blue)':'var(--txt2)',
+              fontSize:12, cursor:'pointer',
+            }}>
+            👁 View
+          </button>
+          {drawing && (
+            <>
+              <span style={{ fontSize:11, color:'var(--cc)', marginLeft:4 }}>
+                {drawPoints.length} points — click near start point to close
+              </span>
+              <button onClick={cancelDraw} style={{ padding:'4px 10px', borderRadius:8, border:'1px solid var(--bdr)', background:'transparent', color:'var(--red)', fontSize:11, cursor:'pointer' }}>Cancel</button>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Filter bar */}
+      <div style={{ display:'flex', flexWrap:'wrap', gap:7, marginBottom:10, alignItems:'center' }}>
+        <button onClick={() => setShowAll(s=>!s)} style={{
+          padding:'4px 12px', borderRadius:99, border:'1px solid var(--bdr)',
+          background: showAll?'var(--surf2)':'transparent',
+          color: showAll?'var(--txt)':'var(--txt2)', fontSize:11, cursor:'pointer',
+          fontFamily:'DM Mono,monospace',
+        }}>
+          {showAll ? 'All history' : `Today (${todayPins.length} pins)`}
+        </button>
+        {['all','fod','cleaned','incident','note','area'].map(t => (
+          <button key={t} onClick={() => setFilterType(t)} style={{
+            padding:'4px 10px', borderRadius:99, border:`1px solid ${filterType===t?'var(--blue)':'var(--bdr)'}`,
+            background: filterType===t?'rgba(59,130,246,0.12)':'transparent',
+            color: filterType===t?'var(--blue)':'var(--txt3)', fontSize:10, cursor:'pointer',
+            fontFamily:'DM Mono,monospace', textTransform:'uppercase',
+          }}>{t}</button>
+        ))}
+        <span style={{ color:'var(--txt3)', fontSize:11, marginLeft:'auto', fontFamily:'DM Mono,monospace' }}>
+          {displayPins.filter(p => filterType==='all'||p.pin_type===filterType).length} pins shown
+        </span>
+      </div>
+
+      {/* Map canvas */}
+      <div ref={wrapRef} style={{ position:'relative', width:'100%', borderRadius:10, overflow:'hidden', border:'1px solid var(--bdr)', cursor: activeTool==='view'?'default':'crosshair' }}>
+        <img
+          ref={imgRef}
+          src={window.__FLOOR_MAP_B64__ || ''}
+          alt="Floor plan"
+          style={{ width:'100%', display:'block', opacity:0.85 }}
+        />
+        <canvas
+          ref={canvasRef}
+          onClick={handleCanvasClick}
+          style={{ position:'absolute', top:0, left:0, width:'100%', height:'100%' }}
+        />
+      </div>
+
+      {/* Legend */}
+      <div style={{ display:'flex', flexWrap:'wrap', gap:10, marginTop:10, fontSize:11 }}>
+        {Object.entries(PIN_TYPES).map(([k,pt]) => (
+          <span key={k} style={{ display:'flex', alignItems:'center', gap:5, color:'var(--txt2)' }}>
+            <span style={{ width:10, height:10, borderRadius:'50%', background:pt.color, display:'inline-block' }}/>
+            {pt.label}
+          </span>
+        ))}
+        <span style={{ display:'flex', alignItems:'center', gap:5, color:'var(--txt3)' }}>
+          <span style={{ width:10, height:10, borderRadius:'50%', background:'#6b7280', display:'inline-block' }}/>
+          Resolved
+        </span>
+      </div>
+
+      {/* Pin counts by section */}
+      <div style={{ display:'grid', gridTemplateColumns:'repeat(4,1fr)', gap:8, marginTop:12 }}>
+        {Object.entries(SECTIONS).map(([k,s]) => {
+          const sectionPins = displayPins.filter(p=>p.section===k)
+          const fodCount = sectionPins.filter(p=>p.pin_type==='fod'&&!p.resolved).length
+          return (
+            <div key={k} style={{ background:'var(--surf2)', borderRadius:8, padding:'10px 12px', border:`1px solid ${s.color}33` }}>
+              <div style={{ fontSize:12, fontWeight:600, color:s.color, marginBottom:4 }}>Section {k}</div>
+              <div style={{ fontSize:11, color:'var(--txt3)' }}>
+                <span style={{ color:'var(--red)' }}>{fodCount} open FOD</span>
+                {' · '}
+                {sectionPins.length} total pins
+              </div>
+            </div>
+          )
+        })}
+      </div>
+
+      {/* Pin form modal */}
+      {pendingPin && (
+        <div style={{ position:'fixed', inset:0, background:'rgba(0,0,0,0.75)', zIndex:1000, display:'flex', alignItems:'center', justifyContent:'center', padding:20 }}
+          onClick={e => e.target===e.currentTarget && setPendingPin(null)}>
+          <div style={{ background:'var(--surf)', border:'1px solid var(--bdr2)', borderRadius:16, padding:22, maxWidth:480, width:'100%', maxHeight:'85vh', overflowY:'auto' }}>
+            <div style={{ display:'flex', alignItems:'center', gap:10, marginBottom:16 }}>
+              <span style={{ width:32, height:32, borderRadius:'50%', background:PIN_TYPES[pendingPin.type]?.color, display:'flex', alignItems:'center', justifyContent:'center', fontSize:16, flexShrink:0 }}>
+                {PIN_TYPES[pendingPin.type]?.icon}
+              </span>
+              <div>
+                <div style={{ fontFamily:'Syne,sans-serif', fontWeight:700, fontSize:15 }}>
+                  Add {PIN_TYPES[pendingPin.type]?.label} pin
+                </div>
+                <div style={{ fontSize:11, color:'var(--txt3)', fontFamily:'DM Mono,monospace' }}>
+                  {pendingPin.section ? `Section ${pendingPin.section}` : 'Outside sections'} · {pendingPin.x},{pendingPin.y}
+                </div>
+              </div>
+              <button onClick={() => setPendingPin(null)} style={{ marginLeft:'auto', background:'none', border:'none', color:'var(--txt3)', fontSize:20, cursor:'pointer' }}>✕</button>
+            </div>
+
+            <div style={{ display:'flex', flexDirection:'column', gap:10 }}>
+              <div>
+                <label style={{ fontSize:10, color:'var(--txt3)', fontFamily:'DM Mono,monospace', textTransform:'uppercase', letterSpacing:'0.06em', display:'block', marginBottom:4 }}>Label</label>
+                <input value={pinForm.label} onChange={e=>setPinForm(f=>({...f,label:e.target.value}))}
+                  placeholder={`e.g. Bolt near rack A3`}
+                  style={{ background:'var(--surf2)', border:'1px solid var(--bdr)', borderRadius:8, padding:'8px 11px', color:'var(--txt)', fontSize:13, width:'100%', outline:'none' }}/>
+              </div>
+              <div>
+                <label style={{ fontSize:10, color:'var(--txt3)', fontFamily:'DM Mono,monospace', textTransform:'uppercase', letterSpacing:'0.06em', display:'block', marginBottom:4 }}>Notes</label>
+                <textarea value={pinForm.notes} onChange={e=>setPinForm(f=>({...f,notes:e.target.value}))}
+                  placeholder="Describe what was found or done..."
+                  style={{ background:'var(--surf2)', border:'1px solid var(--bdr)', borderRadius:8, padding:'8px 11px', color:'var(--txt)', fontSize:13, width:'100%', outline:'none', resize:'vertical', minHeight:70 }}/>
+              </div>
+              {pendingPin.type !== 'cleaned' && (
+                <div>
+                  <label style={{ fontSize:10, color:'var(--txt3)', fontFamily:'DM Mono,monospace', textTransform:'uppercase', letterSpacing:'0.06em', display:'block', marginBottom:4 }}>Severity</label>
+                  <div style={{ display:'flex', gap:7 }}>
+                    {['low','medium','high'].map(s => (
+                      <button key={s} onClick={() => setPinForm(f=>({...f,severity:s}))} style={{
+                        flex:1, padding:'7px', borderRadius:8, cursor:'pointer',
+                        border:`1px solid ${pinForm.severity===s?s==='low'?'var(--success)':s==='medium'?'var(--amber)':'var(--red)':'var(--bdr)'}`,
+                        background: pinForm.severity===s?(s==='low'?'rgba(34,197,94,0.12)':s==='medium'?'rgba(245,158,11,0.12)':'rgba(239,68,68,0.12)'):'transparent',
+                        color: pinForm.severity===s?(s==='low'?'var(--success)':s==='medium'?'var(--amber)':'var(--red)'):'var(--txt2)',
+                        fontSize:11, fontFamily:'DM Mono,monospace',
+                      }}>{s}</button>
+                    ))}
+                  </div>
+                </div>
+              )}
+              <div>
+                <label style={{ fontSize:10, color:'var(--txt3)', fontFamily:'DM Mono,monospace', textTransform:'uppercase', letterSpacing:'0.06em', display:'block', marginBottom:4 }}>Photos</label>
+                <div onClick={() => document.getElementById('pin-photo-input').click()}
+                  style={{ border:'2px dashed var(--bdr2)', borderRadius:8, padding:'14px', textAlign:'center', cursor:'pointer', color:'var(--txt3)', fontSize:12 }}>
+                  <input type="file" id="pin-photo-input" accept="image/*" multiple onChange={addPinPhoto} style={{ display:'none' }}/>
+                  📷 Tap to upload or take photo
+                </div>
+                {pinPhotos.length > 0 && (
+                  <div style={{ display:'grid', gridTemplateColumns:'repeat(4,1fr)', gap:6, marginTop:8 }}>
+                    {pinPhotos.map((p,i) => <img key={i} src={p.preview} alt="" style={{ aspectRatio:'1', objectFit:'cover', borderRadius:6, width:'100%' }}/>)}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div style={{ display:'flex', gap:8, marginTop:16 }}>
+              <button onClick={savePin} disabled={saving} style={{
+                flex:1, padding:12, borderRadius:8, background:'var(--blue)', color:'#fff',
+                fontWeight:700, fontSize:13, border:'none', cursor:'pointer', fontFamily:'Syne,sans-serif',
+              }}>{saving?'Saving...':'Save pin'}</button>
+              <button onClick={() => setPendingPin(null)} style={{
+                padding:'12px 18px', borderRadius:8, background:'transparent', color:'var(--txt2)',
+                fontSize:12, border:'1px solid var(--bdr)', cursor:'pointer',
+              }}>Cancel</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Pin detail modal */}
+      {selectedPin && (
+        <div style={{ position:'fixed', inset:0, background:'rgba(0,0,0,0.75)', zIndex:1000, display:'flex', alignItems:'center', justifyContent:'center', padding:20 }}
+          onClick={e => e.target===e.currentTarget && setSelectedPin(null)}>
+          <div style={{ background:'var(--surf)', border:'1px solid var(--bdr2)', borderRadius:16, padding:22, maxWidth:440, width:'100%', maxHeight:'80vh', overflowY:'auto' }}>
+            <button onClick={() => setSelectedPin(null)} style={{ float:'right', background:'none', border:'none', color:'var(--txt3)', fontSize:20, cursor:'pointer' }}>✕</button>
+            <div style={{ display:'flex', alignItems:'center', gap:10, marginBottom:16 }}>
+              <span style={{ width:36, height:36, borderRadius:'50%', background:PIN_TYPES[selectedPin.pin_type]?.color, display:'flex', alignItems:'center', justifyContent:'center', fontSize:18, flexShrink:0 }}>
+                {PIN_TYPES[selectedPin.pin_type]?.icon}
+              </span>
+              <div>
+                <div style={{ fontFamily:'Syne,sans-serif', fontWeight:700, fontSize:15 }}>{selectedPin.label || PIN_TYPES[selectedPin.pin_type]?.label}</div>
+                <div style={{ fontSize:11, color:'var(--txt3)', fontFamily:'DM Mono,monospace' }}>
+                  {selectedPin.shift_date} · {selectedPin.section ? `Sec ${selectedPin.section}` : '—'} · {selectedPin.technician_name}
+                </div>
+              </div>
+            </div>
+            {selectedPin.notes && <p style={{ fontSize:13, color:'var(--txt2)', lineHeight:1.6, marginBottom:12 }}>{selectedPin.notes}</p>}
+            {selectedPin.severity && (
+              <div style={{ marginBottom:10 }}>
+                <span style={{ fontSize:11, fontFamily:'DM Mono,monospace', padding:'2px 9px', borderRadius:99,
+                  background: selectedPin.severity==='high'?'rgba(239,68,68,0.12)':selectedPin.severity==='medium'?'rgba(245,158,11,0.12)':'rgba(34,197,94,0.12)',
+                  color: selectedPin.severity==='high'?'var(--red)':selectedPin.severity==='medium'?'var(--amber)':'var(--success)',
+                }}>{selectedPin.severity}</span>
+                <span style={{ marginLeft:8, fontSize:11, fontFamily:'DM Mono,monospace',
+                  padding:'2px 9px', borderRadius:99,
+                  background: selectedPin.resolved?'rgba(34,197,94,0.12)':'rgba(239,68,68,0.12)',
+                  color: selectedPin.resolved?'var(--success)':'var(--red)',
+                }}>{selectedPin.resolved?'resolved':'open'}</span>
+              </div>
+            )}
+            {selectedPin.photo_urls?.length > 0 && (
+              <div style={{ display:'grid', gridTemplateColumns:'repeat(3,1fr)', gap:6, marginBottom:12 }}>
+                {selectedPin.photo_urls.map((url,i) => (
+                  <img key={i} src={url} alt="" style={{ aspectRatio:'1', objectFit:'cover', borderRadius:6, width:'100%', cursor:'pointer' }}
+                    onClick={() => window.open(url,'_blank')}/>
+                ))}
+              </div>
+            )}
+            {isTech && !readOnly && (
+              <div style={{ display:'flex', gap:8, marginTop:12 }}>
+                {!selectedPin.resolved && (
+                  <button onClick={() => resolvePin(selectedPin.id)} style={{
+                    flex:1, padding:'9px', borderRadius:8, background:'rgba(34,197,94,0.12)',
+                    color:'var(--success)', border:'1px solid var(--success)', fontSize:12, cursor:'pointer',
+                  }}>Mark resolved</button>
+                )}
+                <button onClick={() => deletePin(selectedPin.id)} style={{
+                  padding:'9px 14px', borderRadius:8, background:'transparent',
+                  color:'var(--red)', border:'1px solid var(--red)', fontSize:12, cursor:'pointer',
+                }}>Delete</button>
+                <button onClick={() => setSelectedPin(null)} style={{
+                  padding:'9px 14px', borderRadius:8, background:'transparent',
+                  color:'var(--txt2)', border:'1px solid var(--bdr)', fontSize:12, cursor:'pointer',
+                }}>Close</button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
